@@ -897,6 +897,16 @@ function App() {
     } catch (e) { return false; }
   };
 
+  // Voor het kantoor-dashboard: de uitkomst van de geopende factuur, om als pdf/Excel naar Exact te slepen.
+  window.grootboekResultaat = () => finalGroups.length ? {
+    leverancier: supplier?.name || "",
+    factuurnummer: invoiceMeta.factuurnummer || "",
+    factuurdatum: invoiceMeta.factuurdatum || "",
+    netto: Math.round(finalTotal * 100) / 100,
+    nietHerkend: unmatched.length,
+    regels: finalGroups.map((g) => ({ grootboek: g.grootboek, naam: g.grootboekNaam || "", btw: g.btwCode || "", bedrag: Math.round(g.total * 100) / 100 })),
+  } : null;
+
   /* ---------- render ---------- */
   const TABS = [
     ["sorteren", "Facturen sorteren"],

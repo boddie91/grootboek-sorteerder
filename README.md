@@ -70,6 +70,8 @@ Supabase gesynchroniseerd. Facturen en resultaten worden nooit bewaard. Handmati
 ### Kantoor-dashboard
 In het dashboard (repo `hoekje-kantoor-dashboard`) draait de tool als gewone webpagina, zonder Office.js. Het dashboard roept
 `window.grootboekLaadPdf(base64, naam)` aan om een pdf te openen die de gebruiker in Outlook (binnen het dashboard) heeft gedownload.
+Omgekeerd leest het dashboard `window.grootboekResultaat()` (leverancier, factuurnummer, -datum, netto totaal, aantal niet-herkende
+regels en subtotalen per grootboek + BTW-code) en maakt daar een sleepbare pdf en Excel-boeking voor Exact Online van.
 Let op: het dashboard heeft een eigen `localStorage` – leveranciers/regels zijn daar niet dezelfde als in de Outlook-invoegtoepassing,
 tenzij ze via online opslag gesynchroniseerd worden.
 
