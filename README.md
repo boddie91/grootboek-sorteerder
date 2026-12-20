@@ -72,6 +72,10 @@ In het dashboard (repo `hoekje-kantoor-dashboard`) draait de tool als gewone web
 `window.grootboekLaadPdf(base64, naam)` aan om een pdf te openen die de gebruiker in Outlook (binnen het dashboard) heeft gedownload.
 Omgekeerd leest het dashboard `window.grootboekResultaat()` (leverancier, factuurnummer, -datum, netto totaal, aantal niet-herkende
 regels en subtotalen per grootboek + BTW-code) en maakt daar een sleepbare pdf en Excel-boeking voor Exact Online van.
+Automatisch klaarzetten: `window.grootboekSorteerPdf(base64, naam, afzender)` sorteert een pdf zonder het scherm te veranderen
+(nieuwste leveranciers/regels uit localStorage; leverancier via factuurtekst of afzender) en geeft hetzelfde formaat als `grootboekResultaat()`,
+plus `totaalIncl` (`extractTotaalIncl`: "te betalen", "totaal incl. btw", "factuurbedrag") en `nietHerkendRegels`.
+Scherm en klaarzetten delen `extractPdfText`, `detectSupplier`, `sortLines` en `resultaatVoorDashboard`: wijzig de sortering alleen daar.
 Let op: het dashboard heeft een eigen `localStorage` – leveranciers/regels zijn daar niet dezelfde als in de Outlook-invoegtoepassing,
 tenzij ze via online opslag gesynchroniseerd worden.
 

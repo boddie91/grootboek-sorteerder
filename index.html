@@ -210,6 +210,136 @@ function extractInvoiceMeta(text, fileName) {
   return { factuurnummer: nr, factuurdatum: date, totaalNetto: total };
 }
 
+// Factuurbedrag inclusief btw ("te betalen", "totaal incl. btw", …): laatste voorkomen onderaan de factuur.
+function extractTotaalIncl(text) {
+  const AMT_RE = "(-?\\d{1,3}(?:[.\\s]\\d{3})*,\\d{2}|-?\\d+\\.\\d{2})";
+  const patterns = [
+    new RegExp("te\\s*betalen[^\\d-]{0,25}" + AMT_RE, "i"),
+    new RegExp("totaal\\s*(?:bedrag\\s*)?incl\\w*\\.?\\s*(?:btw)?[^\\d-]{0,15}" + AMT_RE, "i"),
+    new RegExp("factuurbedrag[^\\d-]{0,15}" + AMT_RE, "i"),
+  ];
+  const lines = (text || "").split("\n");
+  for (const re of patterns) {
+    let v = null;
+    for (const l of lines) { const m = l.match(re); if (m) v = parseNL(m[1]); }
+    if (v !== null) return v;
+  }
+  return null;
+}
+
+// Tekst uit een pdf, regels gereconstrueerd op y-positie.
+async function extractPdfText(buffer) {
+  const pdf = await window.pdfjsLib.getDocument({ data: buffer }).promise;
+  const allLines = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent();
+    const items = content.items
+      .map((it) => ({ str: it.str, x: it.transform[4], y: it.transform[5] }))
+      .filter((it) => it.str.trim().length > 0);
+    items.sort((a, b) => b.y - a.y || a.x - b.x);
+    let currentY = null;
+    let currentLine = [];
+    const tolerance = 2.5;
+    for (const it of items) {
+      if (currentY === null || Math.abs(it.y - currentY) > tolerance) {
+        if (currentLine.length) allLines.push(currentLine.map((i) => i.str).join(" "));
+        currentLine = [it];
+        currentY = it.y;
+      } else {
+        currentLine.push(it);
+      }
+    }
+    if (currentLine.length) allLines.push(currentLine.map((i) => i.str).join(" "));
+  }
+  return allLines.join("\n");
+}
+
+// Leverancier herkennen aan de factuurtekst (of, als hint, de afzender van de mail).
+function detectSupplier(suppliers, text, hint) {
+  const test = (low) => suppliers.find((sp) => {
+    const full = (sp.name || "").toLowerCase();
+    const first = full.split(/\s+/)[0] || "";
+    return full && (low.includes(full) || (first.length >= 4 && low.includes(first)));
+  });
+  return test((text || "").toLowerCase()) || (hint ? test(String(hint).toLowerCase()) : null) || null;
+}
+
+// Regels sorteren in groepen per grootboek + BTW-code. Gebruikt door het scherm én door grootboekSorteerPdf.
+function sortLines(lines, supplier, suppliers, excludedFromMatch = []) {
+  const rules = supplier?.rules || [];
+  const knownNames = {};
+  for (const sp of suppliers) for (const r of sp.rules || []) if (r.grootboekNaam) knownNames[r.grootboek] = r.grootboekNaam;
+  const defaultBtwFor = (line) => (supplier?.btwMap && line.btwLetter && supplier.btwMap[line.btwLetter]) || "";
+  const groups = {};
+  const unmatched = [];
+  const ignoredLines = [];
+  const addToGroup = (grootboek, naam, btw, item) => {
+    const key = grootboek + "|" + btw;
+    if (!groups[key]) groups[key] = { key, grootboek, grootboekNaam: naam, btwCode: btw, items: [], total: 0 };
+    if (naam && !groups[key].grootboekNaam) groups[key].grootboekNaam = naam;
+    groups[key].items.push(item);
+    groups[key].total += item.bedrag;
+  };
+  for (const line of lines) {
+    if (line._forcedGrootboek) {
+      const amount = line._forcedBedrag !== undefined ? line._forcedBedrag : line.bedrag;
+      addToGroup(
+        line._forcedGrootboek,
+        line._forcedNaam || knownNames[line._forcedGrootboek] || "",
+        line._forcedBtw || defaultBtwFor(line),
+        { ...line, bedrag: amount }
+      );
+      continue;
+    }
+    const excluded = excludedFromMatch.includes(line.id);
+    if (line.bedrag === null || (line.autoIgnored && !excluded)) { ignoredLines.push(line); continue; }
+    if (excluded) { unmatched.push(line); continue; }
+    const rule = matchRule(line, rules);
+    if (rule) addToGroup(rule.grootboek, rule.grootboekNaam || knownNames[rule.grootboek] || "", defaultBtwFor(line) || rule.btwCode || "", line);
+    else unmatched.push(line);
+  }
+  const finalGroups = Object.values(groups).sort((a, b) => a.grootboek.localeCompare(b.grootboek) || a.btwCode.localeCompare(b.btwCode));
+  const finalTotal = finalGroups.reduce((s, g) => s + g.total, 0);
+  return { finalGroups, unmatched, ignoredLines, finalTotal, knownNames, defaultBtwFor };
+}
+
+// Uitkomst in het formaat dat het kantoor-dashboard gebruikt.
+function resultaatVoorDashboard({ supplier, meta, finalGroups, finalTotal, unmatched, totaalIncl }) {
+  if (!finalGroups.length) return null;
+  return {
+    leverancier: supplier?.name || "",
+    factuurnummer: meta.factuurnummer || "",
+    factuurdatum: meta.factuurdatum || "",
+    netto: Math.round(finalTotal * 100) / 100,
+    totaalIncl: totaalIncl ?? null,
+    nietHerkend: unmatched.length,
+    nietHerkendRegels: unmatched.slice(0, 20).map((u) => ({ omschrijving: u.clean || u.omschrijving, bedrag: u.bedrag })),
+    regels: finalGroups.map((g) => ({ grootboek: g.grootboek, naam: g.grootboekNaam || "", btw: g.btwCode || "", bedrag: Math.round(g.total * 100) / 100 })),
+  };
+}
+
+// Voor het kantoor-dashboard: een pdf sorteren zonder het scherm te veranderen (automatisch klaarzetten).
+// Gebruikt altijd de nieuwste leveranciers en regels uit localStorage.
+window.grootboekSorteerPdf = async (b64, naam, hint) => {
+  for (let i = 0; !window.pdfjsLib && i < 60; i++) await new Promise((r) => setTimeout(r, 150));
+  if (!window.pdfjsLib) return { fout: "pdf-lezer niet geladen" };
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const text = await extractPdfText(bytes.buffer);
+    const suppliers = loadSuppliers();
+    const supplier = detectSupplier(suppliers, text, hint);
+    if (!supplier) return { fout: "leverancier niet herkend" };
+    const meta = extractInvoiceMeta(text, naam || "");
+    const s = sortLines(parseInvoiceText(text), supplier, suppliers);
+    return resultaatVoorDashboard({ supplier, meta, ...s, totaalIncl: extractTotaalIncl(text) }) || { fout: "geen regels herkend", leverancier: supplier.name };
+  } catch (e) {
+    return { fout: "pdf niet leesbaar" };
+  }
+};
+
 const SB_URL = "https://kimiiwxzjcmgzpgdxkjd.supabase.co";
 const SB_KEY = "sb_publishable_Gi71IgzNYHUjHmECEcgRBw_VcnGlJgU"; // publiek bedoeld; data is beveiligd met inlog + RLS
 const SB_SESSION_KEY = "grootboek-sorteerder-sb-sessie";
@@ -537,33 +667,7 @@ function App() {
   const rules = supplier?.rules || [];
 
   /* ----- PDF ----- */
-  const extractPdfLines = async (file) => {
-    const buffer = await file.arrayBuffer();
-    const pdf = await window.pdfjsLib.getDocument({ data: buffer }).promise;
-    const allLines = [];
-    for (let p = 1; p <= pdf.numPages; p++) {
-      const page = await pdf.getPage(p);
-      const content = await page.getTextContent();
-      const items = content.items
-        .map((it) => ({ str: it.str, x: it.transform[4], y: it.transform[5] }))
-        .filter((it) => it.str.trim().length > 0);
-      items.sort((a, b) => b.y - a.y || a.x - b.x);
-      let currentY = null;
-      let currentLine = [];
-      const tolerance = 2.5;
-      for (const it of items) {
-        if (currentY === null || Math.abs(it.y - currentY) > tolerance) {
-          if (currentLine.length) allLines.push(currentLine.map((i) => i.str).join(" "));
-          currentLine = [it];
-          currentY = it.y;
-        } else {
-          currentLine.push(it);
-        }
-      }
-      if (currentLine.length) allLines.push(currentLine.map((i) => i.str).join(" "));
-    }
-    return allLines.join("\n");
-  };
+  const extractPdfLines = async (file) => extractPdfText(await file.arrayBuffer());
 
   const handlePdfFile = async (file) => {
     if (!file) return;
@@ -721,12 +825,7 @@ function App() {
     setInvoiceMeta(extractInvoiceMeta(text, name || ""));
     setExcludedFromMatch([]);
     setCollapsedGroups({});
-    const low = (text || "").toLowerCase();
-    const found = suppliers.find((sp) => {
-      const full = (sp.name || "").toLowerCase();
-      const first = full.split(/\s+/)[0] || "";
-      return full && (low.includes(full) || (first.length >= 4 && low.includes(first)));
-    });
+    const found = detectSupplier(suppliers, text);
     if (found) setSelectedId(found.id);
     try { window.scrollTo(0, 0); } catch (e) {}
   };
@@ -802,40 +901,7 @@ function App() {
   };
 
   /* ----- sort lines into groups / unmatched / ignored ----- */
-  const knownNames = {};
-  for (const sp of suppliers) for (const r of sp.rules) if (r.grootboekNaam) knownNames[r.grootboek] = r.grootboekNaam;
-  const defaultBtwFor = (line) => (supplier?.btwMap && line.btwLetter && supplier.btwMap[line.btwLetter]) || "";
-
-  const groups = {};
-  const unmatched = [];
-  const ignoredLines = [];
-  const addToGroup = (grootboek, naam, btw, item) => {
-    const key = grootboek + "|" + btw;
-    if (!groups[key]) groups[key] = { key, grootboek, grootboekNaam: naam, btwCode: btw, items: [], total: 0 };
-    if (naam && !groups[key].grootboekNaam) groups[key].grootboekNaam = naam;
-    groups[key].items.push(item);
-    groups[key].total += item.bedrag;
-  };
-  for (const line of lines) {
-    if (line._forcedGrootboek) {
-      const amount = line._forcedBedrag !== undefined ? line._forcedBedrag : line.bedrag;
-      addToGroup(
-        line._forcedGrootboek,
-        line._forcedNaam || knownNames[line._forcedGrootboek] || "",
-        line._forcedBtw || defaultBtwFor(line),
-        { ...line, bedrag: amount }
-      );
-      continue;
-    }
-    const excluded = excludedFromMatch.includes(line.id);
-    if (line.bedrag === null || (line.autoIgnored && !excluded)) { ignoredLines.push(line); continue; }
-    if (excluded) { unmatched.push(line); continue; }
-    const rule = matchRule(line, rules);
-    if (rule) addToGroup(rule.grootboek, rule.grootboekNaam || knownNames[rule.grootboek] || "", defaultBtwFor(line) || rule.btwCode || "", line);
-    else unmatched.push(line);
-  }
-  const finalGroups = Object.values(groups).sort((a, b) => a.grootboek.localeCompare(b.grootboek) || a.btwCode.localeCompare(b.btwCode));
-  const finalTotal = finalGroups.reduce((s, g) => s + g.total, 0);
+  const { finalGroups, unmatched, ignoredLines, finalTotal, knownNames, defaultBtwFor } = sortLines(lines, supplier, suppliers, excludedFromMatch);
   const recognizedCount = finalGroups.reduce((n, g) => n + g.items.length, 0);
   const unmatchedSum = unmatched.reduce((s, l) => s + l.bedrag, 0);
   const linesSum = finalTotal + unmatchedSum;
@@ -898,14 +964,7 @@ function App() {
   };
 
   // Voor het kantoor-dashboard: de uitkomst van de geopende factuur, om als pdf/Excel naar Exact te slepen.
-  window.grootboekResultaat = () => finalGroups.length ? {
-    leverancier: supplier?.name || "",
-    factuurnummer: invoiceMeta.factuurnummer || "",
-    factuurdatum: invoiceMeta.factuurdatum || "",
-    netto: Math.round(finalTotal * 100) / 100,
-    nietHerkend: unmatched.length,
-    regels: finalGroups.map((g) => ({ grootboek: g.grootboek, naam: g.grootboekNaam || "", btw: g.btwCode || "", bedrag: Math.round(g.total * 100) / 100 })),
-  } : null;
+  window.grootboekResultaat = () => resultaatVoorDashboard({ supplier, meta: invoiceMeta, finalGroups, finalTotal, unmatched, totaalIncl: extractTotaalIncl(invoiceText) });
 
   /* ---------- render ---------- */
   const TABS = [
